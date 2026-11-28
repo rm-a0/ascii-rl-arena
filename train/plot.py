@@ -26,20 +26,25 @@ SB3_COLUMNS = {
     "train/clip_fraction": "clip_frac",
 }
 
-# Label and color of each method, in a fixed order.
+# Label and color of each method, in the legend order. The color stays with the method.
 METHODS = {
     "ppo": ("PPO", "#257de0"),
-    "ac": ("Actor-critic", "#f47230"),
     "sb3": ("SB3 PPO", "#00b894"),
+    "ac-tuned": ("Actor-critic, lr 3e-3", "#f2a600"),
+    "ac": ("Actor-critic", "#f47230"),
 }
 
-# Column, title and y label of each figure.
+# Column, title, y label and size in inches of each figure. The small ones go side by
+# side in the report, so their text stays readable when printed at half width.
+WIDE = (6.4, 3.6)
+SMALL = (4.0, 3.0)
+# The last field places the legend in a corner that the curves leave empty.
 FIGURES = [
-    ("win_rate", "Win rate against the moth", "win rate (last 100 fights)"),
-    ("reward", "Fight reward", "mean reward (last 100 fights)"),
-    ("entropy", "Policy entropy", "entropy (nats)"),
-    ("clip_frac", "Share of clipped samples", "clip fraction"),
-]
+    ("win_rate", "Win rate against the moth", "win rate (last 100 fights)", WIDE, "center right"),
+    ("reward", "Fight reward", "mean reward (last 100 fights)", WIDE, "center right"),
+    ("entropy", "Policy entropy", "entropy (nats)", SMALL, "lower left"),
+    ("clip_frac", "Share of clipped samples", "clip fraction", SMALL, "upper right"),
+]  # fmt: skip
 
 TEXT = "#191919"
 MUTED = "#666666"
@@ -82,14 +87,18 @@ def curves(
     return np.array(rows)
 
 
+def seed_text(count: int) -> str:
+    """Return "1 seed" or "<count> seeds"."""
+    return f"{count} seed" + ("s" if count > 1 else "")
+
+
 def label_ends(ax: plt.Axes, ends: list[tuple[float, str, str]]) -> None:
-    """Write each label at the right of its line end, pushed apart if they overlap."""
+    """Write each label at the right of its line end, pushed down if they overlap."""
     low, high = ax.get_ylim()
-    gap = (high - low) * 0.06
+    gap = (high - low) * 0.08
     placed: list[float] = []
-    for y, text, color in sorted(ends):
-        if placed and y - placed[-1] < gap:
-            y = placed[-1] + gap
+    for y, text, color in sorted(ends, reverse=True):
+        y = min(y, high, placed[-1] - gap if placed else high)
         placed.append(y)
         ax.annotate(
             text, (1.01, y), xycoords=("axes fraction", "data"),
@@ -104,6 +113,8 @@ def draw(
     column: str,
     title: str,
     ylabel: str,
+    size: tuple[float, float],
+    legend: str,
     path: Path,
 ) -> None:
     """Draw one figure: a mean line and a seed band for each method."""
@@ -113,7 +124,13 @@ def draw(
     end = min(run["steps"][-1] for runs in shown.values() for run in runs)
     grid = np.linspace(0, end, POINTS)
 
-    fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=200)
+    # The seed count goes in the title if all methods share it, else in each label.
+    counts = [len(runs) for runs in shown.values()]
+    shared = len(set(counts)) == 1
+    if shared:
+        title += f", {seed_text(counts[0])} each"
+
+    fig, ax = plt.subplots(figsize=size, dpi=200)
     ends = []
     for name, runs in shown.items():
         label, color = METHODS.get(name, (name, MUTED))
@@ -124,8 +141,8 @@ def draw(
             x, np.nanmin(values, axis=0), np.nanmax(values, axis=0),
             color=color, alpha=0.15, linewidth=0,
         )  # fmt: skip
-        seeds = f"{len(runs)} seed" + ("s" if len(runs) > 1 else "")
-        ax.plot(x, mean, color=color, linewidth=1.5, label=f"{label} ({seeds})")
+        entry = label if shared else f"{label} ({seed_text(len(runs))})"
+        ax.plot(x, mean, color=color, linewidth=1.5, label=entry)
         last = mean[np.isfinite(mean)][-1]
         ends.append((last, label, color))
 
@@ -142,7 +159,9 @@ def draw(
     for side in ("top", "right", "left", "bottom"):
         ax.spines[side].set_visible(side == "bottom")
     ax.spines["bottom"].set_color(MUTED)
-    ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="best")
+    if column == "clip_frac":
+        ax.set_ylim(bottom=0)
+    ax.legend(frameon=False, fontsize=7, labelcolor=TEXT, loc=legend)
     label_ends(ax, ends)
     fig.tight_layout()
     fig.savefig(path)
@@ -163,8 +182,8 @@ def main() -> None:
 
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
-    for column, title, ylabel in FIGURES:
-        draw(methods, column, title, ylabel, out / f"{column}.png")
+    for column, title, ylabel, size, legend in FIGURES:
+        draw(methods, column, title, ylabel, size, legend, out / f"{column}.png")
     print(f"wrote {len(FIGURES)} figures to {out}/")
 
 

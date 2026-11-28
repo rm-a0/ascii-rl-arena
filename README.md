@@ -1,10 +1,10 @@
 # ascii-rl-arena
 
-A 2D side-view boss fight rendered as ASCII art in the terminal. A reinforcement
-learning agent controls the boss and learns to fight its opponent.
+A 2D side-view boss fight, simulated in Rust and rendered as ASCII art in the terminal.
+A reinforcement learning agent, the wanderer, learns to beat a scripted boss, the moth.
 
-Movement, the world and a first renderer exist. This file lists the decisions made so far
-and the questions that are still open.
+To install and run the course experiment (SFC 2026/27), read [Experiment](#experiment).
+The sections after it list the design decisions and the open questions of the game.
 
 ## Experiment
 
@@ -16,10 +16,16 @@ the scripted moth.
 | -- | -- | -- |
 | PPO | `ppo` | 4 epochs of 4 minibatches, clipped ratio. `train/ppo.py` |
 | Actor-critic | `ac` | 1 gradient step on the whole rollout. The ratio stays 1, so the clip never acts |
+| Actor-critic, lr 3e-3 | `ac-tuned` | As `ac`, with a 10 times larger learning rate |
 | SB3 PPO | `sb3` | The same settings as `ppo`, in SB3. `train/sb3.py` |
 
 All methods use the same network size (two hidden layers of 64) and the same settings in
-`train/config.py`. Every setting is also a command-line flag: add `--help` to a command.
+`train/config.py`, except where the table says otherwise. Every setting is also a
+command-line flag: add `--help` to a command.
+
+The learning rate of `ac-tuned` was chosen from 1e-3, 3e-3 and 1e-2 by the training win
+rate of seed 0 (`results/sweep/` in the submission archive), not by the test. 1e-3 learned too slowly, and with 1e-2
+the policy collapsed to fixed moves.
 
 ### Install
 
@@ -33,16 +39,58 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"   # in each new shell
 
 ### Run
 
-| Command | What it does | Time on 12 threads |
-| -- | -- | -- |
-| `SEEDS=0 scripts/experiment.sh 500000` | Short variant: each method on seed 0 for 0.5M steps, then test and plot | 1 min |
-| `make experiment` | Each method on seeds 0 to 4 for 10M steps, then test and plot | about 1 hour |
-| `uv run python -m train.ppo --seed 3` | One training run | 10–15 min |
-| `make eval` | Test every model in `runs/` | 1 min |
-| `make plot` | Draw the training curves into `runs/plots/` | seconds |
+| Command | What it does | 12 threads | Course VM, 2 cores |
+| -- | -- | -- | -- |
+| `SEEDS=0 scripts/experiment.sh 500000` | Short variant: each method on seed 0 for 0.5M steps, then test and plot | 1 min | 1.5 min |
+| `scripts/experiment.sh` | Main experiment: each method on seeds 0 to 4 for 10M steps, then test and plot | 45 min | about 2 hours |
+| `uv run python -m train.ppo --seed 3` | One training run | 10–15 min | 10–15 min |
+| `uv run python -m train.eval` | Test every model in `runs/` | 1 min | 1 min |
+| `uv run python -m train.plot` | Draw the training curves into `runs/plots/` | seconds | seconds |
+
+The short variant checks that every part runs. 0.5M steps are too few to learn, so expect
+a win rate near 0 %. The agents learn to win after about 2M steps. To see trained agents,
+test the models from the archive (see [Trained models](#trained-models)).
 
 Each run writes `runs/<method>/seed<k>/`: `config.json`, `progress.csv` (one row per
 update), the model (`model.pt` or SB3's `model.zip`) and, after the test, `eval.json`.
+A new run with the same method and seed replaces these files.
+
+### Parameters
+
+Add `--help` to any command for the full list. `train.ppo` and `train.sb3` share these:
+
+| Parameter | Default | Meaning |
+| -- | -- | -- |
+| `--name` | `ppo`, `sb3` | Folder of the run: `runs/<name>/seed<seed>` |
+| `--seed` | 0 | Seed of the network weights and of the fights. Run `k` plays fight seeds from `k × 10⁹` |
+| `--steps` | 5000000 | Env steps of the whole run, over all envs. `make experiment` uses 10M |
+| `--num-envs` | 16 | Fights that run at the same time |
+| `--hidden` | 64 | Units in each of the two hidden layers |
+| `--log-interval` | 5 | Updates between two lines on the terminal |
+| `--ppo.n-steps` | 256 | Steps of each env in one rollout. One update uses `num-envs × n-steps` steps |
+| `--ppo.batch-size` | 1024 | Steps in one minibatch |
+| `--ppo.n-epochs` | 4 | Passes over each rollout |
+| `--ppo.learning-rate` | 0.0003 | Step size of Adam |
+| `--ppo.gamma` | 0.99 | Discount of future rewards |
+| `--ppo.gae-lambda` | 0.95 | λ of the advantage estimate (GAE) |
+| `--ppo.clip-range` | 0.2 | Limit of the probability ratio in the PPO loss |
+| `--ppo.ent-coef` | 0.01 | Weight of the entropy bonus |
+| `--ppo.vf-coef` | 0.5 | Weight of the value loss |
+| `--ppo.max-grad-norm` | 0.5 | Largest gradient norm |
+
+`train.eval` takes `--runs` (the folder to test, default `runs`) and `--fights` (default
+1000). `train.plot` takes `--runs` and `--out` (default `runs/plots`).
+
+### Trained models
+
+The submission archive holds the models, logs and figures of the experiment below in
+`results/`. No command writes there, so a test run cannot replace them. To test the
+trained models on the held-out fights and draw their curves again:
+
+```sh
+uv run python -m train.eval --runs results
+uv run python -m train.plot --runs results --out results/plots
+```
 
 ### Seeds and the test
 
@@ -51,6 +99,23 @@ from `k × 10⁹` upward, so no two runs share a fight. The test plays 1000 figh
 seeds from 2⁶², which no training run reaches. No setting was tuned on the test fights.
 The test reports the greedy policy (the likeliest option in each slot) and the sampled
 policy.
+
+### Results
+
+From `make experiment` at commit `943deed`: 10M steps per run, 5 seeds per method. Test
+values are the mean ± standard deviation over the 5 seeds.
+
+| Method | Test win, greedy | Test win, sampled | Test reward | Training steps to 50 % win | to 90 % win |
+| -- | -- | -- | -- | -- | -- |
+| PPO | 1.00 ± 0.01 | 0.99 ± 0.02 | 29.3 ± 0.7 | 2.2M ± 0.4M | 3.6M ± 0.1M |
+| SB3 PPO | 1.00 ± 0.00 | 0.99 ± 0.01 | 29.1 ± 0.5 | 2.3M ± 0.6M | 3.6M ± 0.6M |
+| Actor-critic, lr 3e-3 | 0.99 ± 0.02 | 0.99 ± 0.03 | 29.2 ± 1.1 | 3.2M ± 0.5M | 4.6M ± 0.7M |
+| Actor-critic | 0.07 ± 0.06 | 0.11 ± 0.06 | −3.1 ± 4.3 | not reached | not reached |
+
+Hardware: Intel Core i5-11400H (6 cores, 12 threads), 16 GB RAM, no GPU. Each run used
+one core, with 5 or 6 runs at a time. One run took 10–13 minutes (PPO, SB3) or 8–10
+minutes (actor-critic). The whole experiment takes about 45 minutes. The submission archive holds the trained
+models and the figures in `results/` (see [Trained models](#trained-models)).
 
 ## Goals
 

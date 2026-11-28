@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Train PPO, the actor-critic and SB3 on each seed, then test and plot them.
+# Train PPO, the actor-critic (two learning rates) and SB3 on each seed, then test and
+# plot them.
 # Usage: scripts/experiment.sh [steps per run]. Default: 10M steps.
 # A short check: SEEDS=0 scripts/experiment.sh 500000
 set -euo pipefail
@@ -14,6 +15,8 @@ for seed in $SEEDS; do
     echo "train.ppo --seed $seed --steps $STEPS"
     # One gradient step on the whole rollout: the ratio stays 1 and the clip never acts.
     echo "train.ppo --name ac --seed $seed --steps $STEPS --ppo.n-epochs 1 --ppo.batch-size 4096"
+    # The same with the learning rate chosen on the training curve of seed 0 (runs/sweep/).
+    echo "train.ppo --name ac-tuned --seed $seed --steps $STEPS --ppo.n-epochs 1 --ppo.batch-size 4096 --ppo.learning-rate 3e-3"
     echo "train.sb3 --seed $seed --steps $STEPS"
 done | xargs -P "$JOBS" -I{} sh -c 'uv run python -m {} > /dev/null && echo "done: {}"'
 
