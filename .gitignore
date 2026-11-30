@@ -18,5 +18,3 @@ __pycache__/
 # Local agent files. The ascii-art skill lives in ../ascii-art-skill.
 .claude/
 
-# Local drafts: the course report and slides. Not part of the repo.
-/docs/

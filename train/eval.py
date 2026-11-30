@@ -50,27 +50,48 @@ def load(run: Path, greedy: bool) -> Policy:
     return policy
 
 
-def play(policy: Policy, fights: int) -> dict[str, float]:
-    """Play each test fight once. Return the win rate and the mean reward and length."""
+# Names of the options that `play` counts: the three directions, then each button.
+DIRECTIONS = ("stand", "toward", "away")
+BUTTONS = ("jump", "dash", "attack", "cast")
+
+
+def play(policy: Policy, fights: int) -> dict[str, float | dict[str, float]]:
+    """Play each test fight once. Return the win rate, the mean reward, length and hits
+    taken, and how often the agent chose each option."""
     torch.manual_seed(0)  # the same samples for every model
     env = arena.VecEnv(fights, seed=TEST_SEED)
     obs = env.reset()
     rewards = np.zeros(fights)
     lengths = np.zeros(fights)
+    taken = np.zeros(fights)
     wins = np.zeros(fights, dtype=bool)
+    directions = np.zeros(len(DIRECTIONS))
+    buttons = np.zeros(len(BUTTONS))
     running = np.ones(fights, dtype=bool)
     # An env that is done starts a new fight. Count only its first one.
     while running.any():
-        obs, reward, done = env.step(policy(obs))
-        rewards += reward * running
-        lengths += running
+        action = policy(obs)
+        directions += np.bincount(action[running, 0], minlength=len(DIRECTIONS))
+        buttons += action[running, 1:].sum(axis=0)
+        obs, reward, done = env.step(action)
         ended = done & running
         wins[ended] = reward[ended] > 0
+        # Without the win or loss reward, a negative step reward counts hits taken.
+        hits = reward - np.where(done, np.where(reward > 0, 10.0, -10.0), 0.0)
+        taken += np.maximum(-hits, 0) * running
+        rewards += reward * running
+        lengths += running
         running &= ~done
+    decisions = lengths.sum()
     return {
         "win_rate": float(wins.mean()),
         "reward": float(rewards.mean()),
         "length": float(lengths.mean()),
+        "hits_taken": float(taken.mean()),
+        "actions": {
+            name: float(count / decisions)
+            for name, count in zip(DIRECTIONS + BUTTONS, [*directions, *buttons])
+        },
     }
 
 
@@ -95,12 +116,12 @@ def main() -> None:
         print(f"{run}: win rate {result['greedy']['win_rate']:.2f} greedy")
 
     print(f"\n{cfg.fights} test fights per model, mean ± std over seeds")
-    print(f"{'method':8} {'seeds':>5}  {'win greedy':>13}  {'win sampled':>13}  {'reward':>13}")
+    print(f"{'method':10} {'seeds':>5}  {'win greedy':>13}  {'win sampled':>13}  {'reward':>13}")
     for name, runs in results.items():
         greedy = [r["greedy"] for r in runs]
         sampled = [r["sampled"] for r in runs]
         print(
-            f"{name:8} {len(runs):5}  {spread([r['win_rate'] for r in greedy]):>13}"
+            f"{name:10} {len(runs):5}  {spread([r['win_rate'] for r in greedy]):>13}"
             f"  {spread([r['win_rate'] for r in sampled]):>13}"
             f"  {spread([r['reward'] for r in greedy]):>13}"
         )

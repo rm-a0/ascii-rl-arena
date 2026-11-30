@@ -4,24 +4,27 @@ A 2D side-view boss fight, simulated in Rust and rendered as ASCII art in the te
 A reinforcement learning agent, the wanderer, learns to beat a scripted boss, the moth.
 
 To install and run the course experiment (SFC 2026/27), read [Experiment](#experiment).
-The sections after it list the design decisions and the open questions of the game.
+In the submission archive, `report.pdf` is the technical report and `results/` holds the
+trained models, logs and figures. The sections after the experiment list the design
+decisions and the open questions of the game.
 
 ## Experiment
 
-The experiment compares two variants of our own actor-critic training on the same env,
+The experiment compares variants of our own actor-critic training on the same env,
 with Stable-Baselines3 (SB3) as the reference. The agent is the wanderer. Its opponent is
 the scripted moth.
 
 | Method | Command name | Update on each rollout of 4096 steps |
 | -- | -- | -- |
 | PPO | `ppo` | 4 epochs of 4 minibatches, clipped ratio. `train/ppo.py` |
-| Actor-critic | `ac` | 1 gradient step on the whole rollout. The ratio stays 1, so the clip never acts |
+| PPO, no clip | `ppo-noclip` | As `ppo`, with a clip range of 1e9 that never acts |
+| Actor-critic, lr 3e-4 | `ac` | 1 gradient step on the whole rollout. The ratio stays 1, so the clip never acts |
 | Actor-critic, lr 3e-3 | `ac-tuned` | As `ac`, with a 10 times larger learning rate |
 | SB3 PPO | `sb3` | The same settings as `ppo`, in SB3. `train/sb3.py` |
 
 All methods use the same network size (two hidden layers of 64) and the same settings in
 `train/config.py`, except where the table says otherwise. Every setting is also a
-command-line flag: add `--help` to a command.
+command-line flag: add `--help` to a `train.*` command.
 
 The learning rate of `ac-tuned` was chosen from 1e-3, 3e-3 and 1e-2 by the training win
 rate of seed 0 (`results/sweep/` in the submission archive), not by the test. 1e-3 learned too slowly, and with 1e-2
@@ -29,6 +32,7 @@ the policy collapsed to fixed moves.
 
 ### Install
 
+Unpack the archive. It has one folder, `<n>-<login>/`: run every command below in it.
 The install needs no admin rights. It puts Rust and uv into your home folder and the
 Python packages into `.venv`. It needs a C compiler (`cc`), which Rust uses as its linker.
 
@@ -42,8 +46,8 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"   # in each new shell
 | Command | What it does | 12 threads | Course VM, 2 cores |
 | -- | -- | -- | -- |
 | `SEEDS=0 scripts/experiment.sh 500000` | Short variant: each method on seed 0 for 0.5M steps, then test and plot | 1 min | 1.5 min |
-| `scripts/experiment.sh` | Main experiment: each method on seeds 0 to 4 for 10M steps, then test and plot | 45 min | about 2 hours |
-| `uv run python -m train.ppo --seed 3` | One training run | 10–15 min | 10–15 min |
+| `scripts/experiment.sh` | Main experiment: each method on seeds 0 to 4 for 10M steps, then test and plot | about 70 min | about 2.5 hours |
+| `uv run python -m train.ppo --seed 3` | One training run of 5M steps, the default | 5 min | 5–10 min |
 | `uv run python -m train.eval` | Test every model in `runs/` | 1 min | 1 min |
 | `uv run python -m train.plot` | Draw the training curves into `runs/plots/` | seconds | seconds |
 
@@ -53,17 +57,45 @@ test the models from the archive (see [Trained models](#trained-models)).
 
 Each run writes `runs/<method>/seed<k>/`: `config.json`, `progress.csv` (one row per
 update), the model (`model.pt` or SB3's `model.zip`) and, after the test, `eval.json`.
-A new run with the same method and seed replaces these files.
+`eval.json` holds the test results and how often the agent chose each option (the
+strategy table of the report). A new run with the same method and seed replaces these
+files.
+
+### Play the game
+
+To see what the agent trains against, play the wanderer against the moth yourself:
+
+```sh
+make run      # or: cargo run -p arena-render --example preview
+```
+
+| Key | Action |
+| -- | -- |
+| `a`, `d` | move left, right |
+| space | jump |
+| left mouse button | attack with the sword |
+| right mouse button | cast the orb (once per 5 s) |
+| Shift | dash (only in terminals that report Shift on its own, such as kitty) |
+| `p`, `r`, `n` | pause, restart, other arena |
+| `-`, `=` | slower, faster |
+| Esc | quit |
+
+The first start compiles the game for about a minute. The fight starts paused: press
+`p` to play. The moth has 20 hit points and the wanderer 5, and the moth attacks at once.
+The fight needs a terminal of at least 192 × 44 characters: until it fits, the game shows
+a message. Use full screen and zoom out, for example with Ctrl+- (two or three times) in
+GNOME Terminal. In kitty, `scripts/preview.sh` sets the
+font size for you, and a held key stays held; in other terminals a held key repeats.
 
 ### Parameters
 
-Add `--help` to any command for the full list. `train.ppo` and `train.sb3` share these:
+Add `--help` to a `train.*` command for the full list, or run `scripts/experiment.sh --help`. `train.ppo` and `train.sb3` share these:
 
 | Parameter | Default | Meaning |
 | -- | -- | -- |
 | `--name` | `ppo`, `sb3` | Folder of the run: `runs/<name>/seed<seed>` |
 | `--seed` | 0 | Seed of the network weights and of the fights. Run `k` plays fight seeds from `k × 10⁹` |
-| `--steps` | 5000000 | Env steps of the whole run, over all envs. `make experiment` uses 10M |
+| `--steps` | 5000000 | Env steps of the whole run, over all envs. `scripts/experiment.sh` uses 10M |
 | `--num-envs` | 16 | Fights that run at the same time |
 | `--hidden` | 64 | Units in each of the two hidden layers |
 | `--log-interval` | 5 | Updates between two lines on the terminal |
@@ -84,8 +116,10 @@ Add `--help` to any command for the full list. `train.ppo` and `train.sb3` share
 ### Trained models
 
 The submission archive holds the models, logs and figures of the experiment below in
-`results/`. No command writes there, so a test run cannot replace them. To test the
-trained models on the held-out fights and draw their curves again:
+`results/`. No training run writes there, so a test run cannot replace the models.
+The two commands below test the trained models on the held-out fights and draw their
+curves again; they rewrite the test results and figures in `results/` with the same
+values:
 
 ```sh
 uv run python -m train.eval --runs results
@@ -102,19 +136,21 @@ policy.
 
 ### Results
 
-From `make experiment` at commit `943deed`: 10M steps per run, 5 seeds per method. Test
+From `scripts/experiment.sh`, with the training code of commit `943deed` (later commits
+change only comments, scripts and plots): 10M steps per run, 5 seeds per method. Test
 values are the mean ± standard deviation over the 5 seeds.
 
 | Method | Test win, greedy | Test win, sampled | Test reward | Training steps to 50 % win | to 90 % win |
 | -- | -- | -- | -- | -- | -- |
 | PPO | 1.00 ± 0.01 | 0.99 ± 0.02 | 29.3 ± 0.7 | 2.2M ± 0.4M | 3.6M ± 0.1M |
+| PPO, no clip | 0.99 ± 0.01 | 0.98 ± 0.02 | 28.9 ± 0.9 | 3.2M ± 1.1M | 4.9M ± 1.0M |
 | SB3 PPO | 1.00 ± 0.00 | 0.99 ± 0.01 | 29.1 ± 0.5 | 2.3M ± 0.6M | 3.6M ± 0.6M |
 | Actor-critic, lr 3e-3 | 0.99 ± 0.02 | 0.99 ± 0.03 | 29.2 ± 1.1 | 3.2M ± 0.5M | 4.6M ± 0.7M |
-| Actor-critic | 0.07 ± 0.06 | 0.11 ± 0.06 | −3.1 ± 4.3 | not reached | not reached |
+| Actor-critic, lr 3e-4 | 0.07 ± 0.06 | 0.11 ± 0.06 | −3.1 ± 4.3 | not reached | not reached |
 
 Hardware: Intel Core i5-11400H (6 cores, 12 threads), 16 GB RAM, no GPU. Each run used
 one core, with 5 or 6 runs at a time. One run took 10–13 minutes (PPO, SB3) or 8–10
-minutes (actor-critic). The whole experiment takes about 45 minutes. The submission archive holds the trained
+minutes (actor-critic). The whole experiment takes about 70 minutes. The submission archive holds the trained
 models and the figures in `results/` (see [Trained models](#trained-models)).
 
 ## Goals
@@ -132,14 +168,14 @@ models and the figures in `results/` (see [Trained models](#trained-models)).
 | -- | -- |
 | Language | Rust for the simulation and the renderer. Python for training |
 | View | 2D side view: one floor, gravity, jump, dash |
-| Learner | The wanderer first, against the scripted moth boss. The boss learns later |
+| Learner | The wanderer, against the scripted moth boss. The boss as the learner is planned |
 | Opponents | Any fighter can face any other. Each fighter gets its actions from a controller: keyboard, scripted bot or trained policy |
 | Order of work | Easiest setup first: a scripted boss against a human, then a learning boss against a scripted player bot. Human opponents and other learning agents come after that |
 | First mechanics | Hollow Knight: the Knight as the player and Hornet as the boss |
 | Later mechanics | Other games, for example 2D versions of Elden Ring bosses |
 | Mechanic structure | No scripting language. Moves and mechanics are Rust code that follows a common structure, so that a new move or mechanic is cheap to add |
 | Training | PPO in Python. The Rust simulation is exposed to Python through PyO3 |
-| Trained policy in the game | Exported to ONNX and run from Rust |
+| Trained policy in the game | Planned, not built yet: exported to ONNX and run from Rust |
 | Reward | Configurable, not fixed in code |
 | Frame size | A fixed grid of 192 × 44 cells, centered in the terminal, so the art is made for one size. With kitty, `scripts/preview.sh` sets the font size so that the grid fills the screen |
 | Art | Hand-made ASCII art files in `crates/arena-render/art/`: two arenas (`hollow.txt`, `lake.txt`) and the frames of each fighter. Fighters are drawn facing right and mirrored for facing left. A frame can also set cell background colors, for light such as a lantern's glow. A background can start as a picture converted to ASCII, then adjusted by hand |

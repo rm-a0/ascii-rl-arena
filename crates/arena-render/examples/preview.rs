@@ -1,4 +1,4 @@
-//! Run a fight: you play the wanderer against the moth's bot.
+//! Run a fight: you play the wanderer against the moth's bot. The fight starts paused.
 //!
 //! Run: `scripts/preview.sh` for a kitty window whose font fits the grid, or
 //! `cargo run -p arena-render --example preview`. Keys: esc quit, p pause, r restart,
@@ -98,6 +98,12 @@ fn hud(frame: &mut Frame, col: i32, row: i32, text: &str) {
         frame.put(col + i, row, ch, HUD);
         frame.set_bg(col + i, row, BACKDROP);
     }
+}
+
+/// Write the pause notice and the main keys under the status line.
+fn pause_hint(frame: &mut Frame) {
+    let text = "PAUSED · p to play · a d move · space jump · mouse: left attack, right cast";
+    hud(frame, 0, 1, text);
 }
 
 /// Return the value after `name` in the arguments.
@@ -214,6 +220,22 @@ impl Fight {
 
     /// Run the ticks that are due by `now` at `pace`, `MAX_STEPS_PER_FRAME` at most. Taps
     /// come up after the first tick.
+    /// Step the fight up to `now`, or hold it while it is paused or over.
+    fn advance(
+        &mut self,
+        next_tick: &mut Instant,
+        now: Instant,
+        pace: f64,
+        taps: &mut Vec<char>,
+        paused: bool,
+    ) {
+        if paused || self.world.is_over() {
+            *next_tick = now;
+        } else {
+            self.catch_up(next_tick, now, pace, taps);
+        }
+    }
+
     fn catch_up(&mut self, next_tick: &mut Instant, now: Instant, pace: f64, taps: &mut Vec<char>) {
         let tick = Duration::from_secs_f64(1.0 / (TICK_RATE * pace));
         let mut steps = 0;
@@ -359,18 +381,15 @@ fn main() -> io::Result<()> {
     let releases = enable_input();
     let mut taps = Vec::new();
     let start = Instant::now();
-    let mut paused_at: Option<f32> = None;
+    let mut paused_at: Option<f32> = Some(0.0); // start paused, until the player is ready
     let mut next_tick = Instant::now();
     let mut meter = Meter::new();
     let result = 'run: loop {
         let t = paused_at.unwrap_or_else(|| start.elapsed().as_secs_f32());
 
         // Step the fight at a fixed rate, whatever the frame rate is.
-        let now = Instant::now();
-        if paused_at.is_some() || fight.world.is_over() {
-            next_tick = now;
-        }
-        fight.catch_up(&mut next_tick, now, pace, &mut taps);
+        let paused = paused_at.is_some();
+        fight.advance(&mut next_tick, Instant::now(), pace, &mut taps, paused);
 
         let drawn = term.draw(|f| {
             let area = f.area();
@@ -389,6 +408,9 @@ fn main() -> io::Result<()> {
                 0,
                 &status(&fight.world, fight.seed, pace, meter.fps),
             );
+            if paused {
+                pause_hint(&mut frame);
+            }
             f.render_widget(&frame, rect);
             if rect.y > area.y {
                 note(
@@ -446,7 +468,9 @@ fn too_small(buf: &mut Buffer, area: Rect, grid: (u16, u16)) {
             "The window is {}x{} cells. The arena needs {}x{}.",
             area.width, area.height, grid.0, grid.1
         ),
-        "Make the font smaller (ctrl+shift+minus in kitty) or the window bigger.".to_string(),
+        "Make the font smaller (ctrl+minus in most terminals, ctrl+shift+minus in kitty)"
+            .to_string(),
+        "or the window bigger.".to_string(),
     ];
     for (dy, line) in (0..).zip(&lines) {
         let w = u16::try_from(line.chars().count()).unwrap_or(u16::MAX);

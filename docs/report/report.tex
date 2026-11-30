@@ -1,0 +1,620 @@
+% SFC 2026/27 project report. Draft: reword and restructure before submission.
+% Build: tectonic report.tex   (or: pdflatex, bibtex, pdflatex, pdflatex)
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,margin=2cm]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[english]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+% Marks the places to check or fill in. Remove before submission.
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlength{\parskip}{0.2em}
+% Less white space around figures and tables.
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+% Let floats share pages with text instead of collecting on pages of their own.
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.9}
+
+\begin{document}
+
+\noindent
+{\Large\bfseries Reusing Experience in Actor-Critic Training:\\[0.15em]
+PPO and a Plain Actor-Critic in a 2D Fighting Game}\\[0.4em]
+Michal Rep\v{c}ík, xrepcim00 \hfill SFC 2026/27 -- Reinforcement Learning\\
+\rule{\textwidth}{0.4pt}
+
+% =========================================================================
+\section{Introduction}
+\label{sec:intro}
+
+This project trains a reinforcement learning (RL) agent to win a 2D boss
+fight. Unlike a model in supervised learning, an RL agent has no fixed
+dataset. It learns a \emph{policy}, a rule that maps what it observes to an
+action, from the rewards it receives while playing, and every batch of this
+experience costs simulation time. How much a method learns from one batch
+therefore decides how long the training takes.
+
+We compare two methods of the actor-critic family that differ in exactly this.
+Both play a batch of game steps with the current policy and then update the
+policy on it. A \emph{plain actor-critic} uses each batch for one update.
+\emph{Proximal Policy Optimization} (PPO)~\cite{Schulman2017} reuses it for
+several updates and limits how far one batch may change the policy, because
+after the first update the batch no longer matches the policy that is being
+trained (Section~\ref{sec:background}). PPO is the more complex method, and
+the goal of this project is to measure what its extra mechanism is worth. We
+ask four questions:
+
+\begin{enumerate}
+  \item At the same amount of experience, does PPO learn faster than a plain
+    actor-critic, also when the actor-critic gets a learning rate tuned for it?
+  \item Do the methods differ in how often the final agent wins?
+  \item Does PPO still learn when it reuses the batch without the limit?
+  \item Does the trained agent win fights that it has not been trained on?
+\end{enumerate}
+
+Our own contribution consists of three parts. First, we designed the fight
+simulation and the RL environment in Rust and exposed them to Python through
+PyO3. Second, we implemented the RL core -- the actor-critic network, rollout
+collection, generalised advantage estimation (GAE)~\cite{Schulman2016} and the
+PPO loss -- in PyTorch. Third, we compared the methods in an experiment with
+five seeds each, with the PPO of Stable-Baselines3 (SB3)~\cite{Raffin2021} as
+the reference implementation and a held-out set of test fights for the final
+evaluation.
+
+The rest of the report is organised as follows.
+Section~\ref{sec:background} summarises the method,
+Section~\ref{sec:system} describes the design of the simulation and
+Section~\ref{sec:env} the environment. Section~\ref{sec:impl} covers the
+implementation and its verification, Section~\ref{sec:exp} defines the
+experiment, Section~\ref{sec:results} presents the results and
+Section~\ref{sec:discussion} discusses them together with the limitations of
+the work.
+
+% =========================================================================
+\section{Background}
+\label{sec:background}
+
+\paragraph{Actor-critic.}
+The agent consists of two neural networks. The \emph{actor} is the policy
+$\pi_\theta$: for an observed state, it gives a probability to every action,
+and the agent samples its action from these probabilities. The \emph{critic}
+$V$ estimates the value of a state: the reward that the agent can expect from
+this state on, where a reward $k$ steps ahead counts $\gamma^k$ times, with
+$\gamma < 1$. Training makes actions that turned out better than the critic
+expected more likely, and the other actions less likely~\cite{Sutton2018}. The
+critic learns to predict the rewards that the agent actually gets.
+
+\paragraph{Advantage.}
+How much better an action was than expected is its \emph{advantage}. We
+estimate it with generalised advantage estimation (GAE)~\cite{Schulman2016},
+computed backwards over the batch:
+\begin{equation}
+  \delta_t = r_t + \gamma (1 - d_t)\, V(s_{t+1}) - V(s_t), \qquad
+  \hat{A}_t = \delta_t + \gamma \lambda (1 - d_t)\, \hat{A}_{t+1},
+  \label{eq:gae}
+\end{equation}
+where $s_t$ is the state, $r_t$ the reward and $d_t$ is 1 if the fight ended
+in step $t$, else 0. $\delta_t$ compares the critic's estimate before the
+step with the reward plus the estimate after it. $\hat{A}_t$ adds up these
+errors over the following steps with weights that decay by $\gamma\lambda$ per
+step; $\lambda = 0.95$ sets how far ahead the estimate looks. The factor
+$1 - d_t$ stops the sum at the end of a fight. The critic learns to predict
+the return $\hat{R}_t = \hat{A}_t + V(s_t)$.
+
+\paragraph{The PPO clip.}
+To measure how far the current policy has moved from the policy that
+collected the batch, PPO uses the probability ratio
+$\rho_t = \pi_\theta(a_t \mid s_t) / \pi_{\theta_\text{old}}(a_t \mid s_t)$
+of each action $a_t$ in the batch. If $\rho_t > 1$, the action has become more
+likely since the batch was collected. PPO stops the update of an action once
+it has moved by more than $\varepsilon = 0.2$ in the direction that its
+advantage asks for (Table~\ref{tab:clip}). The objective that PPO maximises
+is~\cite{Schulman2017}
+\begin{equation}
+  L^\text{CLIP} = \mathbb{E}_t\!\left[\min\!\left(\rho_t \hat{A}_t,\;
+  \operatorname{clip}(\rho_t, 1 - \varepsilon, 1 + \varepsilon)\, \hat{A}_t\right)\right],
+  \label{eq:clip}
+\end{equation}
+where $\operatorname{clip}$ limits $\rho_t$ to $[1 - \varepsilon, 1 + \varepsilon]$
+and $\mathbb{E}_t$ is the mean over the batch. Where the clipped term is the
+smaller one, it does not depend on $\theta$, so its gradient is zero: these
+are the ``stop'' rows of Table~\ref{tab:clip}. The full loss is
+$-L^\text{CLIP} + c_v (V(s_t) - \hat{R}_t)^2 - c_e H_t$: the second term
+trains the critic and the entropy $H_t$ of the policy rewards it for staying
+random, which keeps the agent exploring ($c_v = 0.5$, $c_e = 0.01$).
+
+\begin{table}[!htb]
+  \centering\small
+  \begin{tabular}{@{}llcl@{}}
+    \toprule
+    \textbf{Advantage} & \textbf{Ratio} & \textbf{Example} & \textbf{Update}\\
+    \midrule
+    positive (better than expected) & $\rho_t \le 1 + \varepsilon$ & 1.1 &
+      make the action more likely\\
+    positive & $\rho_t > 1 + \varepsilon$ & 1.5 &
+      stop: already 20\,\% more likely\\
+    negative (worse than expected) & $\rho_t \ge 1 - \varepsilon$ & 0.9 &
+      make the action less likely\\
+    negative & $\rho_t < 1 - \varepsilon$ & 0.5 &
+      stop: already 20\,\% less likely\\
+    \bottomrule
+  \end{tabular}
+  \caption{When the clip stops the update of one action ($\varepsilon = 0.2$).
+    A move in the wrong direction, such as a worse action that became more
+    likely, is never stopped.}
+  \label{tab:clip}
+\end{table}
+
+\paragraph{The plain actor-critic as a special case.}
+If the batch is used for exactly one update on the whole batch, the policy has
+not changed before that update, so $\rho_t = 1$ for every action. The clip
+never applies, and the gradient of Eq.~\eqref{eq:clip} becomes the standard
+actor-critic gradient
+$\mathbb{E}_t[\hat{A}_t \nabla_\theta \log \pi_\theta(a_t \mid s_t)]$, as in
+A2C~\cite{Mnih2016}. Both methods therefore run the same code and the only difference
+is the number of updates per batch.
+
+% =========================================================================
+\section{System design}
+\label{sec:system}
+
+The game is a 2D side-view boss fight inspired by metroidvania games such as
+Hollow Knight. The fighters run, jump, dash and attack, and each move has
+start-up, active and recovery frames, so the timing of a move matters as much
+as the choice. The game is written in Rust, about 2\,500 lines in five crates
+(Figure~\ref{fig:system}a). At its centre is the simulation, which knows
+nothing about learning, input or drawing. It advances the fight by one tick of
+$1/60$\,s from the actions of both fighters and reports hits, deaths and the
+timeout as events. It is deterministic, so the same seed and the same actions
+always give the same fight.
+
+The other crates use the simulation in different ways. A \texttt{Controller}
+interface turns the state of the fight into an action: the keyboard lets a
+human play, and a scripted bot plays the moth. The environment crate turns the
+simulation into an RL environment. It computes the observation and the reward
+and steps many fights at once (\texttt{VecEnv}), more than 450\,000 steps per
+second on one core with random actions, and a PyO3 bridge passes these steps
+to Python as NumPy arrays. The terminal renderer (Figure~\ref{fig:system}b)
+draws the arena as a grid of characters and only reads the fight. The agent
+does not use this picture yet; the grid is meant as a future observation for
+a convolutional network or a transformer, in place of the hand-designed
+vector.
+
+\begin{figure}[!htb]
+  \centering
+  \begin{subfigure}[c]{0.34\textwidth}
+    \centering
+    \begin{tikzpicture}[
+        box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize,
+          minimum width=2.3cm, minimum height=0.6cm, inner sep=2pt},
+        py/.style={box, fill=blue!6},
+        rs/.style={box, fill=orange!8},
+        arr/.style={-{Stealth[length=4pt]}, thin},
+        node distance=0.35cm and 0.3cm]
+      \node[py] (train) {\texttt{train/} (PyTorch)\\PPO, actor-critic, test};
+      \node[rs, below=of train] (py) {\texttt{arena-py}\\PyO3 bridge};
+      \node[rs, below=of py] (env) {\texttt{arena-env}\\observation, reward};
+      \node[rs, below=of env] (sim) {\texttt{arena-sim}\\world, fighters};
+      \node[rs, right=of env] (ctl) {\texttt{arena-control}\\keyboard, bot};
+      \node[rs, right=of py] (ren) {\texttt{arena-render}\\terminal};
+      \draw[arr] (train) -- (py);
+      \draw[arr] (py) -- (env);
+      \draw[arr] (env) -- (sim);
+      \draw[arr] (env) -- (ctl);
+      \draw[arr] (ctl) |- (sim);
+      \draw[arr] (ren.east) -- ++(0.25,0) |- ([yshift=-1.5pt]sim.east);
+    \end{tikzpicture}
+    \caption{Crates. An arrow means ``uses''.}
+  \end{subfigure}\hfill
+  \begin{subfigure}[c]{0.63\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{fig/fight.png}
+    \caption{A fight in the terminal renderer: the wanderer (left) and the moth (centre), with the health bar of the moth below. Colours inverted for print.}
+  \end{subfigure}
+  \caption{The fight simulation and its users. The renderer and the keyboard
+    controller let a human play against the moth; training uses the same
+    simulation through the environment.}
+  \label{fig:system}
+\end{figure}
+
+% =========================================================================
+\section{Environment}
+\label{sec:env}
+
+The agent controls the \emph{wanderer} and fights the \emph{moth}, a boss
+driven by a scripted bot (Table~\ref{tab:game}a). The bot backs off when the
+wanderer crowds it, answers hits with a gust or a dash, punishes missed
+attacks and chooses its moves by distance, with random chances. The bot is
+seeded, so each fight seed gives the moth different decisions. A fight ends
+when a fighter dies or after 90 seconds. The agent decides every 4 ticks
+(frame skip~\cite{Mnih2015}), which gives 15 decisions per second; with
+$\gamma = 0.99$, it looks about 7 seconds ahead. A random agent wins 0\,\% of
+its fights.
+
+Table~\ref{tab:game} gives the fighters, the action and the reward, and
+Table~\ref{tab:obs} the observation. The action has five parts, which combine
+freely into 48 actions. The direction is relative to the moth, and all
+observed positions and velocities are relative to the agent, so the policy
+does not depend on the side of the arena that the agent stands on.
+
+\begin{table}[!htb]
+  \centering\small
+  \begin{subtable}{\textwidth}
+    \centering
+    \begin{tabular}{@{}lcl@{}}
+      \toprule
+      \textbf{Fighter} & \textbf{HP} & \textbf{Moves (damage)}\\
+      \midrule
+      Wanderer (agent) & 5 & sword attack (1), magic orb shot (1, once per
+        5\,s), jump, dash\\
+      Moth (scripted) & 20 & stab (1), lunge (2), dive from above (2, once
+        per 5\,s), wing gust that throws the foe back (1)\\
+      \bottomrule
+    \end{tabular}
+    \caption{Fighters. To win, the agent must land 20 hits and take fewer
+      than 5.}
+    \label{tab:fighters}
+  \end{subtable}\\[6pt]
+  \begin{subtable}[t]{0.52\textwidth}
+    \centering
+    \begin{tabular}[t]{@{}ll@{}}
+      \toprule
+      \textbf{Action part} & \textbf{Options}\\
+      \midrule
+      Direction & stand, toward the moth, away from it\\
+      Jump, dash & off, on (each)\\
+      Attack, cast & off, on (each)\\
+      \bottomrule
+    \end{tabular}
+    \caption{Action.}
+    \label{tab:action}
+  \end{subtable}\hfill
+  \begin{subtable}[t]{0.44\textwidth}
+    \centering
+    \begin{tabular}[t]{@{}lr@{}}
+      \toprule
+      \textbf{Event} & \textbf{Reward}\\
+      \midrule
+      Hit dealt / taken & $+1$ / $-1$\\
+      Win & $+10$\\
+      Loss or timeout & $-10$\\
+      \bottomrule
+    \end{tabular}
+    \caption{Reward.}
+    \label{tab:reward}
+  \end{subtable}
+  \caption{The game.}
+  \label{tab:game}
+\end{table}
+
+\begin{table}[!htb]
+  \centering\small
+  \begin{tabular}{@{}lrl@{}}
+    \toprule
+    \textbf{Group} & \textbf{Values} & \textbf{Content}\\
+    \midrule
+    Spacing & 5 & gap between the fighters, both heights, room behind each\\
+    Motion & 8 & both velocities, ground contact, facing the foe\\
+    Condition & $2 \times 9$ & health, state and current move (one-hot), for each fighter\\
+    Timers & $2 \times 6$ & time until the fighter can act, dash and move cooldowns\\
+    Threat & 5 & phase of the moth's move (one-hot), time until it can hit\\
+    Projectiles & $2 \times 3$ & projectile in flight and its offset, for each fighter\\
+    Clock & 1 & part of the fight time left\\
+    \bottomrule
+  \end{tabular}
+  \caption{The 55 values of the observation, scaled to about $[-1, 3]$.}
+  \label{tab:obs}
+\end{table}
+
+% =========================================================================
+\section{Implementation and verification}
+\label{sec:impl}
+
+\paragraph{Network.}
+The actor and the critic are separate multilayer perceptrons with two hidden
+layers of 64 units and $\tanh$ activations, as in CleanRL~\cite{Huang2022}.
+Since the five parts of the action are independent, the actor outputs one
+probability distribution for each part, 11 values in total ($3 + 4 \times 2$),
+and the probability of a whole action is the product of the five.
+
+\paragraph{Training loop.}
+Each update collects a rollout of 256 steps in each of the 16 environments
+(4096 transitions), computes the advantages with Eq.~\eqref{eq:gae} and then
+optimises the loss. PPO shuffles the rollout into minibatches of 1024 and runs
+4 epochs, which gives 16 gradient steps per rollout. Advantages are normalised
+per minibatch and the gradient norm is clipped to 0.5, as in SB3.
+Table~\ref{tab:settings} lists all settings. They follow common PPO defaults;
+none of them was tuned, and the test fights were not used to choose them.
+
+\begin{table}[!htb]
+  \centering\small
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Setting} & \textbf{Value} & \textbf{Setting} & \textbf{Value}\\
+    \midrule
+    Environments & 16 & Discount $\gamma$ & 0.99\\
+    Steps per rollout & 256 per environment & GAE $\lambda$ & 0.95\\
+    Minibatch & 1024 & Clip $\varepsilon$ & 0.2\\
+    Epochs & 4 & Value weight $c_v$ & 0.5\\
+    Optimiser & Adam, learning rate $3 \times 10^{-4}$ & Entropy weight $c_e$ & 0.01\\
+    Hidden layers & $2 \times 64$, $\tanh$ & Gradient norm & 0.5\\
+    \bottomrule
+  \end{tabular}
+  \caption{Training settings of PPO. Table~\ref{tab:methods} lists what the
+    other methods change.}
+  \label{tab:settings}
+\end{table}
+
+\paragraph{Correctness checks.}
+We tested the implementation with three checks, from a single function to the
+whole training loop. First, the advantage function reproduces a three-step
+example computed by hand, in which a fight ends inside the rollout. Second,
+replaying the stored actions of a rollout in a fresh environment gives the same
+observations and rewards, so the rollout collection pairs every action with
+the observation in which it was chosen. Third, our PPO, run with the settings
+and network size of SB3, matches SB3 in learning speed and test results
+(Section~\ref{sec:results}).
+
+% =========================================================================
+\section{Experiment}
+\label{sec:exp}
+
+The experiment compares five methods (Table~\ref{tab:methods}). Each trains
+for 10 million environment steps, once with each of the seeds 0 to 4. The
+seed sets the initial weights of the networks and the fights: run $k$ plays
+the fight seeds from $k \times 10^9$ upward, so no two runs share a fight.
+
+\begin{table}[!htb]
+  \centering\small
+  \begin{tabular}{@{}lccl@{}}
+    \toprule
+    \textbf{Method} & \textbf{Updates per batch} & \textbf{Learning rate} &
+      \textbf{Purpose}\\
+    \midrule
+    PPO & 16 & $3 \times 10^{-4}$ & our implementation\\
+    PPO, no clip & 16 & $3 \times 10^{-4}$ & $\varepsilon = 10^9$: is the clip needed?\\
+    Actor-critic, lr $3 \times 10^{-4}$ & 1 & $3 \times 10^{-4}$ & differs from PPO only in reuse\\
+    Actor-critic, lr $3 \times 10^{-3}$ & 1 & $3 \times 10^{-3}$ & learning rate tuned for it\\
+    SB3 PPO & 16 & $3 \times 10^{-4}$ & reference implementation\\
+    \bottomrule
+  \end{tabular}
+  \caption{The methods. All use the same network and the other settings of
+    Table~\ref{tab:settings}.}
+  \label{tab:methods}
+\end{table}
+
+\noindent
+The actor-critic takes 16 times fewer gradient steps than PPO, so the learning
+rate of PPO may be too small for it. We chose its tuned rate from $10^{-3}$,
+$3 \times 10^{-3}$ and $10^{-2}$ by the training curve of one run with
+seed~0; at $10^{-2}$, the policy collapsed to fixed moves and never won.
+
+\paragraph{Metrics.}
+We measure how fast each method learns and how strong the final agent is.
+\emph{Learning speed} is the number of environment steps until the win rate
+over the last 100 training fights first reaches 50\,\%. \emph{Final strength}
+is the win rate on 1000 test fights after training. The test fights use seeds
+from $2^{62}$, which no training run reaches, and every model is tested once,
+without any model selection. We test the \emph{greedy} policy, which takes the
+most likely option in each part of the action, and the \emph{sampled} policy
+used in training. All runs used one core of an Intel Core i5-11400H CPU and one
+run took around 8--13 minutes.
+
+% =========================================================================
+\section{Results}
+\label{sec:results}
+
+Figure~\ref{fig:winrate} shows the training win rate, Figure~\ref{fig:steps}
+the learning speed of each run and Table~\ref{tab:results} the results on the
+test fights. In short, the methods differ in how fast they learn, not in how
+well the final agent plays.
+
+The learning speed, measured in steps to a 50\,\% win rate, splits the methods
+into three groups. The fastest are the two PPO implementations with the clip:
+ours needs $2.2 \pm 0.4$ million steps and SB3 PPO about the same, which
+confirms our implementation. About one million steps later follow the tuned
+actor-critic and PPO without the clip, both at 3.2 million; PPO without the
+clip also varies most between seeds, from 2.3 to 5.0 million. The
+actor-critic at the learning rate of PPO never reaches 50\,\% and wins only
+11\,\% of its fights after 10 million steps.
+
+The final result is almost the same for all methods that learned the task.
+They win 98--100\,\% of the test fights, as many as in their last training
+fights, with the greedy and the sampled policy alike. Only the untuned
+actor-critic stays far behind, with 7\,\%.
+
+\begin{figure}[!htb]
+  \centering
+  \includegraphics[width=0.72\textwidth]{fig/win_rate.png}
+  \caption{Training win rate over the last 100 fights. Each run is smoothed
+    with a moving average over 0.3 million steps. Lines are the mean of five
+    seeds; bands span the lowest and the highest seed.}
+  \label{fig:winrate}
+\end{figure}
+
+\begin{figure}[!htb]
+  \centering
+  \includegraphics[width=0.72\textwidth]{fig/steps_to_50.png}
+  \caption{Learning speed: one dot per seed, the bar marks the mean.}
+  \label{fig:steps}
+\end{figure}
+
+\begin{table}[!htb]
+  \centering\small
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    & \multicolumn{3}{c}{\textbf{Test, 1000 fights}} &
+      \multicolumn{2}{c}{\textbf{Training steps to}}\\
+    \cmidrule(lr){2-4}\cmidrule(l){5-6}
+    \textbf{Method} & \textbf{Win, greedy} & \textbf{Win, sampled} &
+      \textbf{Reward} & \textbf{50\,\% win} & \textbf{90\,\% win}\\
+    \midrule
+    PPO & $1.00 \pm 0.01$ & $0.99 \pm 0.02$ & $29.3 \pm 0.7$ &
+      $2.2\text{M} \pm 0.4\text{M}$ & $3.6\text{M} \pm 0.1\text{M}$\\
+    PPO, no clip & $0.99 \pm 0.01$ & $0.98 \pm 0.02$ & $28.9 \pm 0.9$ &
+      $3.2\text{M} \pm 1.1\text{M}$ & $4.9\text{M} \pm 1.0\text{M}$\\
+    Actor-critic, lr $3 \times 10^{-4}$ & $0.07 \pm 0.06$ & $0.11 \pm 0.06$ &
+      $-3.1 \pm 4.3$ & not reached & not reached\\
+    Actor-critic, lr $3 \times 10^{-3}$ & $0.99 \pm 0.02$ & $0.99 \pm 0.03$ &
+      $29.2 \pm 1.1$ & $3.2\text{M} \pm 0.5\text{M}$ &
+      $4.6\text{M} \pm 0.7\text{M}$\\
+    SB3 PPO & $1.00 \pm 0.00$ & $0.99 \pm 0.01$ & $29.1 \pm 0.5$ &
+      $2.3\text{M} \pm 0.6\text{M}$ & $3.6\text{M} \pm 0.6\text{M}$\\
+    \bottomrule
+  \end{tabular}
+  \caption{Results as the mean $\pm$ standard deviation over five seeds. The
+    reward is the mean test reward of the greedy policy.}
+  \label{tab:results}
+\end{table}
+
+% =========================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{The role of the clip.}
+The clip is what makes the reuse of a batch useful. Both PPO variants make 16
+updates per batch, but only the one with the clip learns faster than the tuned
+actor-critic, which makes one. Without the clip, PPO is as slow as the
+actor-critic and varies much more between seeds ($\pm 1.0$M against
+$\pm 0.1$M steps to 90\,\% wins).
+
+A likely reason is how far the updates move the policy. The batch was
+collected with the probabilities that the policy had before the first update.
+Without the clip, the later updates can move these probabilities far away, so
+they learn from data that no longer fits the policy. With the clip, only about
+5\,\% of the samples reach the limit: the clip changes few updates, but keeps
+all of them close to the data. The clip also makes PPO less sensitive to the
+learning rate. It learned with the default rate, while the actor-critic needed
+a ten times larger one and failed with $10^{-2}$.
+
+\paragraph{The untuned actor-critic.}
+At the learning rate of PPO, the actor-critic learns almost nothing, because
+one update per batch barely changes the policy. This shows in two
+ways. First, its policy stays almost random. The entropy of the policy, which
+measures how random it is, stays near 3.2 (Figure~\ref{fig:entropy}), close to
+the maximum of 3.85, while the entropy of the other methods falls below 1.0 as
+their agents settle on their moves. Second, it has not learned how to fight:
+its greedy agent never moves away from the moth (Table~\ref{tab:strategy}),
+and its fights last 1168 decisions on average, close to the limit of 1350, so
+most of them end in a timeout.
+
+\begin{figure}[!htb]
+  \centering
+  \begin{minipage}[c]{0.56\textwidth}
+    \centering\footnotesize
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{@{}lccccccc@{}}
+      \toprule
+      \textbf{Method} & \textbf{toward} & \textbf{away} & \textbf{jump} &
+        \textbf{dash} & \textbf{attack} & \textbf{cast} & \textbf{hits}\\
+      \midrule
+      PPO & 0.61 & 0.26 & 0.47 & 0.32 & 0.31 & 0.20 & 0.5\\
+      PPO, no clip & 0.49 & 0.32 & 0.64 & 0.32 & 0.14 & 0.20 & 0.8\\
+      AC, lr $3{\times}10^{-4}$ & 0.82 & 0.00 & 0.28 & 0.07 & 0.40 & 0.41 & 1.4\\
+      AC, lr $3{\times}10^{-3}$ & 0.71 & 0.17 & 0.59 & 0.23 & 0.25 & 0.21 & 0.5\\
+      SB3 PPO & 0.49 & 0.42 & 0.61 & 0.28 & 0.26 & 0.23 & 0.7\\
+      \bottomrule
+    \end{tabular}
+    \captionof{table}{Strategies of the greedy agents in the test fights,
+      mean of five seeds: the share of decisions with each option, and the
+      hits taken per fight (out of 5 hit points).}
+    \label{tab:strategy}
+  \end{minipage}\hfill
+  \begin{minipage}[c]{0.4\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{fig/entropy.png}
+    \captionof{figure}{Policy entropy, smoothed and drawn as in
+      Figure~\ref{fig:winrate}.}
+    \label{fig:entropy}
+  \end{minipage}
+\end{figure}
+
+\paragraph{Learned strategies.}
+Table~\ref{tab:strategy} shows how often the greedy agents choose each option.
+All winning agents approach the moth most of the time, jump in 38--85\,\% of
+their decisions, attack in 9--36\,\% of them and take less than one hit per
+fight on average. Apart from this, the strategies differ more between seeds
+than between methods: three seeds stand still in 36--44\,\% of their
+decisions, while most others rarely do. No agent relies on the orb. It can be
+fired once per 5 seconds, and the agents press cast in 3--42\,\% of their
+decisions, mostly while it is still cooling down. Every method found a winning
+strategy, but the seed had a larger effect on which one than the method.
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item \textbf{The task is solved.} The best methods reach almost 100\,\%
+    wins, so the comparison is about learning speed, not the best play.
+  \item \textbf{One opponent and one representation.} All results hold for a
+    single scripted opponent and a hand-designed observation vector. A
+    comparison of function approximators -- a convolutional network or a
+    transformer on the character grid of the renderer against the MLP on the
+    vector -- was planned but is left for future work.
+  \item \textbf{Timeouts.} A timeout ends the episode like a loss and is not
+    bootstrapped as a cut-off~\cite{Pardo2018}, the same for all methods.
+  \item \textbf{Tuning.} The learning rate of the actor-critic was chosen from
+    three values on one seed. PPO was not tuned at all, which, if anything,
+    favours the actor-critic.
+  \item \textbf{Cheap environment.} An actor-critic update is 16 times
+    cheaper, so in wall-clock time the tuned actor-critic and PPO both reach
+    50\,\% wins after about 2.7 minutes. Fewer environment steps matter when
+    the environment is expensive.
+  \item \textbf{Five seeds.} The bands show the range of five seeds, not a
+    confidence interval~\cite{Henderson2018}.
+\end{itemize}
+
+% =========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We built a 2D boss fight in Rust, an RL environment around it and our own
+actor-critic training, and measured what PPO gains from reusing each batch of
+experience. Our PPO matched SB3 and won 100\,\% of 1000 held-out test
+fights. Compared with an actor-critic with a
+tuned learning rate, it needed about 1.4 times fewer environment steps and its
+runs were more consistent, while both reached the same final win rate. PPO
+without the clip gained nothing from the reuse, so the gain comes from reuse
+and the clip together. Future work includes a convolutional network or a
+transformer on the character grid of the renderer, a trained agent inside the
+game that can be watched or played against, harder generalisation tests with a
+more random boss or changed damage and cooldowns, self-play and the boss as
+the learner.
+
+% =========================================================================
+\section*{Use of AI tools}
+
+The author used Claude Code (Opus 5.5) during the project. The author wrote
+the simulation, the fighters, the scripted bot, the observation, the action
+space, the reward and the training core (the network, rollout collection, GAE
+and the PPO loss); the agent gave hints throughout the whole process (design,
+architecture, implementation), helped with debugging and code reviews.
+The agent wrote the terminal renderer, the Rust--Python bridge, the logging,
+part of evaluation, plotting, shell scripts, and drafts of the documentation and
+of this report based on the author's notes and draft, which the author further revised,
+reworded and adjusted.
+The rules for the tool are in \texttt{CLAUDE.md} in the repository. Outside
+code that was studied and used by the tool as reference for implementation and research 
+is listed in \texttt{SOURCES.md} and credited in the source.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
