@@ -5,7 +5,7 @@ A reinforcement learning agent, the wanderer, learns to beat a scripted boss, th
 
 To install and run the course experiment (SFC 2026/27), read [Experiment](#experiment).
 In the submission archive, `report.pdf` is the technical report and `results/` holds the
-trained models, logs and figures. The sections after the experiment list the design
+trained models and logs. The sections after the experiment list the design
 decisions and the open questions of the game.
 
 ## Experiment
@@ -115,11 +115,12 @@ Add `--help` to a `train.*` command for the full list, or run `scripts/experimen
 
 ### Trained models
 
-The submission archive holds the models, logs and figures of the experiment below in
-`results/`. No training run writes there, so a test run cannot replace the models.
+The submission archive holds the models and logs of the experiment below in `results/`.
+To fit the 5 MB limit of the faculty system, its logs are rounded to 6 significant digits,
+which changes no result, and the figures are left out: `report.pdf` shows them. No training run writes there, so a test run cannot replace the models.
 The two commands below test the trained models on the held-out fights and draw their
-curves again; they rewrite the test results and figures in `results/` with the same
-values:
+curves again into `results/plots/`; the test rewrites `eval.json` in `results/` with the
+same values:
 
 ```sh
 uv run python -m train.eval --runs results
