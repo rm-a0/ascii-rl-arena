@@ -1,5 +1,7 @@
 # ascii-rl-arena
 
+https://github.com/user-attachments/assets/db1b33fd-8372-44c8-b084-ffc571ddae4d
+
 A 2D side-view boss fight, simulated in Rust and rendered as ASCII art in the terminal.
 A reinforcement learning agent, the wanderer, learns to beat a scripted boss, the moth.
 
